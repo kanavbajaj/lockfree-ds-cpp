@@ -4,12 +4,17 @@
 #include <memory>
 #include <optional>
 
+#include "hazard_pointers.hpp"
+
 /**
  * Lock-free stack implementation using atomic operations
  * Based on Treiber's algorithm
  * 
  * Thread-safe: Multiple threads can push/pop concurrently
- * Memory-safe: Uses smart pointers for automatic memory management
+ * Memory reclamation: popped nodes are retired through hazard pointers
+ * (see hazard_pointers.hpp), so a node is never freed while another thread
+ * may still read it. This also rules out ABA on head_: a node a thread has
+ * protected cannot be freed, so its address cannot come back as a new node.
  */
 template<typename T>
 class LockFreeStack {
@@ -28,8 +33,14 @@ public:
     LockFreeStack() : head_(nullptr) {}
     
     ~LockFreeStack() {
-        // Clean up remaining nodes
-        while (pop().has_value()) {}
+        // No other thread may use the stack while it is destroyed,
+        // so the remaining nodes can be deleted directly.
+        Node* current = head_.load(std::memory_order_relaxed);
+        while (current != nullptr) {
+            Node* next = current->next;
+            delete current;
+            current = next;
+        }
     }
     
     // Non-copyable, non-movable
@@ -75,25 +86,34 @@ public:
      * @return Optional containing the value if stack is not empty
      */
     std::optional<T> pop() {
-        Node* old_head = head_.load(std::memory_order_acquire);
+        auto& hazards = lockfree_detail::this_thread_hazards();
         
-        while (old_head != nullptr) {
-            if (head_.compare_exchange_weak(
+        while (true) {
+            // Publish old_head before reading old_head->next, so no other
+            // thread can free it while we look at it.
+            Node* old_head = hazards.protect(0, head_);
+            if (old_head == nullptr) {
+                hazards.clear(0);
+                return std::nullopt; // Stack is empty
+            }
+            
+            Node* next = old_head->next;
+            if (head_.compare_exchange_strong(
                 old_head,
-                old_head->next,
-                std::memory_order_release,
-                std::memory_order_acquire
+                next,
+                std::memory_order_acquire,
+                std::memory_order_relaxed
             )) {
-                // Successfully popped
-                T result = *old_head->data;
-                delete old_head;
+                // Successfully popped: only this thread reads the data now,
+                // other threads may still read old_head->next until they
+                // drop their hazard pointer, so retire instead of delete.
+                hazards.clear(0);
+                T result = std::move(*old_head->data);
+                lockfree_detail::retire(old_head);
                 return result;
             }
-            // CAS failed, retry with updated head
-            old_head = head_.load(std::memory_order_acquire);
+            // CAS failed, another thread changed head; retry
         }
-        
-        return std::nullopt; // Stack is empty
     }
     
     /**
@@ -105,7 +125,8 @@ public:
     }
     
     /**
-     * Get approximate size (not thread-safe snapshot)
+     * Get size. Walks the nodes without protecting them, so only call it
+     * while no other thread is popping.
      */
     size_t size() const {
         size_t count = 0;

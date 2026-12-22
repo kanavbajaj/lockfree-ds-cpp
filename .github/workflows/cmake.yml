@@ -39,3 +39,27 @@ jobs:
       run: ctest -C ${{env.BUILD_TYPE}} --output-on-failure
       shell: bash
 
+
+  sanitizers:
+    # Runs the tests under AddressSanitizer (use-after-free, leaks) and
+    # ThreadSanitizer (data races), 20 times each
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        sanitizer: [address, thread]
+
+    steps:
+    - uses: actions/checkout@v3
+
+    - name: Configure CMake
+      run: cmake -B ${{github.workspace}}/build -DCMAKE_BUILD_TYPE=Debug -DLOCKFREE_SANITIZER=${{ matrix.sanitizer }}
+      shell: bash
+
+    - name: Build
+      run: cmake --build ${{github.workspace}}/build
+      shell: bash
+
+    - name: Test
+      working-directory: ${{github.workspace}}/build
+      run: ctest --output-on-failure --repeat until-fail:20
+      shell: bash
