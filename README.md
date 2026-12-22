@@ -10,19 +10,19 @@ A high-performance implementation of lock-free data structures using atomic oper
 
 - **Lock-Free Stack**: Treiber's algorithm implementation
 - **Lock-Free Queue**: Michael & Scott's algorithm implementation  
-- **Lock-Free Hash Table**: Separate chaining with atomic operations
+- **Lock-Free Hash Table**: Separate chaining with Harris-Michael lock-free lists
 - **Thread-Safe**: All operations are safe for concurrent access
 - **Modern C++**: Uses C++17 features (std::atomic, std::optional, smart pointers)
-- **Memory Safe**: Proper memory management with RAII principles
+- **Safe Memory Reclamation**: Hazard pointers, so no thread frees a node another thread is reading
 
 ## Features
 
 - **Lock-Free Stack**: Treiber's algorithm implementation
 - **Lock-Free Queue**: Michael & Scott's algorithm implementation  
-- **Lock-Free Hash Table**: Separate chaining with atomic operations
+- **Lock-Free Hash Table**: Separate chaining with Harris-Michael lock-free lists
 - **Thread-Safe**: All operations are safe for concurrent access
 - **Modern C++**: Uses C++17 features (std::atomic, std::optional, smart pointers)
-- **Memory Safe**: Proper memory management with RAII principles
+- **Safe Memory Reclamation**: Hazard pointers, so no thread frees a node another thread is reading
 
 ## Algorithms Used
 
@@ -38,10 +38,18 @@ A high-performance implementation of lock-free data structures using atomic oper
 - O(1) enqueue and dequeue operations
 
 ### Lock-Free Hash Table
-- Separate chaining with lock-free linked lists
-- Atomic operations at bucket level
-- Handles collisions with linked list chains
+- Separate chaining; each bucket is a Harris-Michael lock-free linked list
+- Remove marks a node's next pointer first (logical delete), then unlinks it (physical delete); searches help unlink marked nodes
+- New keys go in at the bucket head, only after searching the chain, so a key is stored once
+- Values sit behind an atomic pointer, so an update swaps in a new value instead of overwriting one a reader may be copying
 - O(1) average case for insert/find/remove
+
+### Memory Reclamation (Hazard Pointers)
+A lock-free structure cannot simply `delete` a node it removed: another thread may have read the pointer a moment earlier and still be about to use it. All three structures use hazard pointers (`include/hazard_pointers.hpp`):
+- Before reading a shared node, a thread publishes the node's address in one of its hazard pointer slots, then re-reads the shared pointer to check the node is still reachable
+- A thread that removes a node retires it to its own list instead of deleting it
+- When that list grows, the thread deletes only the retired nodes that no thread has published
+- This also prevents ABA: a node a thread protects cannot be freed, so its address cannot be reused by a new node while the thread's CAS expects it
 
 ## Building
 
@@ -172,9 +180,7 @@ for (auto& t : consumers) {
 
 ## Performance Characteristics
 
-- **Lock-Free Stack**: ~10-50M operations/second (depending on hardware)
-- **Lock-Free Queue**: ~5-30M operations/second
-- **Lock-Free Hash Table**: ~1-10M operations/second (depends on load factor)
+The structures have not been benchmarked yet. The stack stress test prints a rough throughput figure for the machine it runs on.
 
 Performance varies based on:
 - Number of threads
@@ -186,9 +192,10 @@ Performance varies based on:
 
 All data structures are **thread-safe** and can be accessed concurrently from multiple threads without external synchronization. However:
 
-- `empty()`, `size()` methods provide snapshots and may be immediately outdated
-- Value updates in hash table are not atomic (structure is maintained, but value updates may race)
-- Memory ordering guarantees follow C++11 memory model (acquire-release semantics)
+- `empty()` provides a snapshot and may be immediately outdated
+- `size()` walks the nodes without hazard pointers, so only call it while no other thread is removing elements
+- Hash table value updates swap the value pointer atomically, so a reader sees either the old or the new value
+- Memory ordering guarantees follow C++11 memory model (acquire-release semantics, plus sequentially consistent operations for hazard pointers)
 
 ## Memory Model
 
@@ -196,13 +203,15 @@ The implementations use C++11 memory ordering:
 - **Acquire**: Ensures subsequent reads see effects of operations before release
 - **Release**: Ensures previous writes are visible to threads that acquire
 - **Relaxed**: Used where ordering guarantees aren't needed
+- **Sequentially consistent**: Used to publish and check hazard pointers, so a thread either sees that a node was removed or the remover sees its hazard pointer
 
 ## Limitations
 
-1. **ABA Problem**: The implementations handle ABA in most cases, but complex scenarios may require additional mechanisms (e.g., hazard pointers)
-2. **Memory Reclamation**: Uses standard `delete` - for production, consider hazard pointers or epoch-based reclamation
-3. **Hash Table Value Updates**: Concurrent value updates may race (structure remains consistent)
-4. **Size Operations**: `size()` and `empty()` are approximate snapshots
+1. **Fixed Hash Table Size**: The bucket count is set at construction; the table does not resize
+2. **Hazard Pointer Slots**: Each thread has 4 hazard pointer slots, shared by all structures it uses
+3. **Retired Memory**: Removed nodes are freed in batches, so memory is returned a little later than with plain `delete`; leftovers are freed at program exit
+4. **Size Operations**: `size()` is only safe while no other thread removes elements; `empty()` is a snapshot
+5. **Hash Table Updates**: An update that races with a remove of the same key is retried, so the value is never lost, but the update is not a single atomic step with respect to that remove
 
 ## Testing
 
@@ -216,6 +225,14 @@ Run tests with:
 ```bash
 ./test_lockfree
 ```
+
+Run them under AddressSanitizer (use-after-free, leaks) or ThreadSanitizer (data races), on GCC or Clang:
+```bash
+cmake -B build-asan -DCMAKE_BUILD_TYPE=Debug -DLOCKFREE_SANITIZER=address
+cmake --build build-asan
+cd build-asan && ctest --output-on-failure --repeat until-fail:20
+```
+Use `-DLOCKFREE_SANITIZER=thread` for ThreadSanitizer. CI runs both.
 
 ## Resume Highlights
 
